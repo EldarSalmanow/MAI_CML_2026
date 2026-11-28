@@ -1,66 +1,65 @@
-from __future__ import annotations
+from typing import Callable
 
 import numpy as np
-import pandas as pd
 from numpy.typing import ArrayLike
-from sklearn.metrics import (
-    mean_absolute_error,
-    mean_absolute_percentage_error,
-    mean_squared_error,
-    r2_score,
-)
 
-
-def _to_1d_float_array(arr: ArrayLike) -> np.ndarray:
-    """Преобразует входные данные в одномерный numpy-массив типа float64."""
-    return np.asarray(arr, dtype=np.float64).ravel()
+MetricFn = Callable[[ArrayLike, ArrayLike], float]
 
 
 def mse(y_true: ArrayLike, y_pred: ArrayLike) -> float:
-    """Mean Squared Error (среднеквадратичная ошибка)."""
-    y_t = _to_1d_float_array(y_true)
-    y_p = _to_1d_float_array(y_pred)
-    return float(np.mean((y_t - y_p) ** 2))
+    y_true = np.asarray(y_true, dtype=float).ravel()
+    y_pred = np.asarray(y_pred, dtype=float).reshape(y_true.shape)
+
+    return float(np.mean((y_true - y_pred) ** 2))
 
 
 def mae(y_true: ArrayLike, y_pred: ArrayLike) -> float:
-    """Mean Absolute Error (средняя абсолютная ошибка)."""
-    y_t = _to_1d_float_array(y_true)
-    y_p = _to_1d_float_array(y_pred)
-    return float(np.mean(np.abs(y_t - y_p)))
+    y_true = np.asarray(y_true, dtype=float).ravel()
+    y_pred = np.asarray(y_pred, dtype=float).reshape(y_true.shape)
+
+    return float(np.mean(np.abs(y_true - y_pred)))
 
 
-def r2(y_true: ArrayLike, y_pred: ArrayLike) -> float:
-    """Коэффициент детерминации R^2."""
-    y_t = _to_1d_float_array(y_true)
-    y_p = _to_1d_float_array(y_pred)
+def r2_score(y_true: ArrayLike, y_pred: ArrayLike) -> float:
+    y_true = np.asarray(y_true, dtype=float).ravel()
+    y_pred = np.asarray(y_pred, dtype=float).reshape(y_true.shape)
 
-    ss_res = np.sum((y_t - y_p) ** 2)
-    ss_tot = np.sum((y_t - np.mean(y_t)) ** 2)
+    if y_true.size < 2:
+        return float("nan")
 
-    if ss_tot == 0.0:
-        return 1.0 if ss_res == 0.0 else 0.0
-    return float(1.0 - ss_res / ss_tot)
+    if np.all(y_true == y_true[0]):
+        return float(np.array_equal(y_true, y_pred))
 
+    squared_error = np.sum((y_true - y_pred) ** 2)
+    total_variation = np.sum((y_true - y_true.mean()) ** 2)
 
-def mape(y_true: ArrayLike, y_pred: ArrayLike) -> float:
-    """Mean Absolute Percentage Error (в долях, аналогично sklearn)."""
-    y_t = _to_1d_float_array(y_true)
-    y_p = _to_1d_float_array(y_pred)
-
-    eps = np.finfo(np.float64).eps
-    denominator = np.maximum(np.abs(y_t), eps)
-    return float(np.mean(np.abs(y_t - y_p) / denominator))
+    return float(1 - squared_error / total_variation)
 
 
-def compare_metrics_with_sklearn(y_true: ArrayLike, y_pred: ArrayLike) -> pd.DataFrame:
-    """Сравнивает наши реализации всех 4 метрик с эталонами из sklearn."""
-    rows = [
-        ("MSE", mse(y_true, y_pred), float(mean_squared_error(y_true, y_pred))),
-        ("MAE", mae(y_true, y_pred), float(mean_absolute_error(y_true, y_pred))),
-        ("R2", r2(y_true, y_pred), float(r2_score(y_true, y_pred))),
-        ("MAPE", mape(y_true, y_pred), float(mean_absolute_percentage_error(y_true, y_pred))),
-    ]
-    df = pd.DataFrame(rows, columns=["Metric", "Custom", "Sklearn"])
-    df["Abs_Diff"] = (df["Custom"] - df["Sklearn"]).abs()
-    return df
+def mape(y_true: ArrayLike, y_pred: ArrayLike, eps: float = np.finfo(np.float64).eps) -> float:
+    y_true = np.asarray(y_true, dtype=float).ravel()
+    y_pred = np.asarray(y_pred, dtype=float).reshape(y_true.shape)
+
+    return float(np.mean(np.abs(y_true - y_pred) / np.maximum(np.abs(y_true), eps)))
+
+
+METRICS: dict[str, MetricFn] = {"MSE": mse, "MAE": mae, "R^2": r2_score, "MAPE": mape}
+
+
+def compare_metrics_with_sklearn(
+    y_true: ArrayLike, y_pred: ArrayLike, atol: float = 1e-8,
+) -> dict[str, dict[str, float | bool]]:
+    from sklearn import metrics as sk
+
+    references = dict(zip(METRICS, (
+        sk.mean_squared_error, sk.mean_absolute_error, sk.r2_score, sk.mean_absolute_percentage_error,
+    )))
+    comparison = {}
+    for name, metric in METRICS.items():
+        score = metric(y_true, y_pred)
+        expected = float(references[name](y_true, y_pred))
+        comparison[name] = {
+            "NumPy": score, "sklearn": expected,
+            "Совпадают": bool(np.isclose(score, expected, atol=atol, equal_nan=True)),
+        }
+    return comparison

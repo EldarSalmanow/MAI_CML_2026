@@ -1,155 +1,91 @@
-from __future__ import annotations
+"""K-fold and leave-one-out validation with a fresh fit in each fold."""
 
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import ArrayLike
+from pandas import DataFrame, factorize
 
-from src.metrics import mae, mape, mse, r2
+from .config import SEED
+from .preprocessing import target_vector
+
+Features = DataFrame | ArrayLike
+Fold = tuple[np.ndarray, np.ndarray]
+FitPredictor = Callable[[Features, np.ndarray], Callable[[Features], ArrayLike]]
 
 
+@dataclass(frozen=True)
 class KFold:
-    """Разбиение данных на K фолдов (аналог sklearn.model_selection.KFold)."""
+    n_splits: int = 5
+    shuffle: bool = True
+    random_state: int = SEED
 
-    def __init__(
-        self,
-        n_splits: int = 5,
-        shuffle: bool = True,
-        random_state: int | None = 42,
-    ) -> None:
-        if n_splits < 2:
-            raise ValueError(f"n_splits должен быть >= 2, получено {n_splits}")
-        self.n_splits = n_splits
-        self.shuffle = shuffle
-        self.random_state = random_state
+    def split(self, X: Features, groups: ArrayLike | None = None) -> Iterator[Fold]:
+        """Keep rows with the same group label in the same validation fold."""
+        codes = None
+        n_units = len(X)
+        if groups is not None:
+            labels = np.asarray(groups)
+            if labels.shape != (len(X),):
+                raise ValueError("Supply one group label per row.")
+            codes, unique = factorize(labels, use_na_sentinel=False)
+            n_units = len(unique)
+        if not 2 <= self.n_splits <= n_units:
+            raise ValueError("n_splits must be between 2 and the number of rows or groups.")
 
-    def split(self, X: ArrayLike) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        """Генерирует пары индексов (train_idx, val_idx) для каждого фолда."""
-        n_samples = len(X)
-        if self.n_splits > n_samples:
-            raise ValueError(
-                f"n_splits ({self.n_splits}) не может превышать число объектов ({n_samples})."
-            )
-
-        indices = np.arange(n_samples)
+        indices = np.arange(n_units)
         if self.shuffle:
-            rng = np.random.default_rng(self.random_state)
-            rng.shuffle(indices)
-
-        # Точное распределение размеров фолдов (если n_samples не делится нацело)
-        fold_sizes = np.full(self.n_splits, n_samples // self.n_splits, dtype=int)
-        fold_sizes[: n_samples % self.n_splits] += 1
-
-        current = 0
-        for fold_size in fold_sizes:
-            start, stop = current, current + fold_size
-            val_idx = indices[start:stop]
-            train_idx = np.concatenate([indices[:start], indices[stop:]])
-            yield train_idx, val_idx
-            current = stop
+            indices = np.random.default_rng(self.random_state).permutation(n_units)
+        folds = np.array_split(indices, self.n_splits)
+        for i, validation in enumerate(folds):
+            training = np.concatenate(folds[:i] + folds[i + 1 :])
+            if n_units < len(X):
+                training = np.flatnonzero(np.isin(codes, training))
+                validation = np.flatnonzero(np.isin(codes, validation))
+            yield training, validation
 
 
 class LeaveOneOut:
-    """Кросс-валидация Leave-One-Out (каждый объект по очереди становится валидацией)."""
-
-    def split(self, X: ArrayLike) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        """Генерирует пары индексов (train_idx, val_idx) длины n-1 и 1."""
-        n_samples = len(X)
-        if n_samples < 2:
-            raise ValueError("Для LeaveOneOut нужно минимум 2 объекта.")
-
-        indices = np.arange(n_samples)
-        for i in range(n_samples):
-            val_idx = np.array([i], dtype=int)
-            train_idx = np.concatenate([indices[:i], indices[i + 1 :]])
-            yield train_idx, val_idx
+    def split(self, X: Features) -> Iterator[Fold]:
+        """Hold out one row at a time."""
+        if len(X) < 2:
+            raise ValueError("Leave-one-out needs at least two samples.")
+        rows = np.arange(len(X))
+        for i in rows:
+            yield rows[rows != i], rows[i : i + 1]
 
 
-def cross_val_evaluate(
-    X: ArrayLike,
-    y: ArrayLike,
-    splitter: KFold | LeaveOneOut,
-    model_factory: Callable[[], Any],
-    scaler_factory: Callable[[], Any] | None = None,
-) -> dict[str, Any]:
-    """Проводит честную кросс-валидацию без утечки данных и считает OOF-метрики."""
-    X_arr = np.asarray(X, dtype=np.float64)
-    y_arr = np.asarray(y, dtype=np.float64).ravel()
+def cross_validate(X: Features, y: ArrayLike, folds: Iterable[Fold], fit: FitPredictor) -> np.ndarray:
+    """Give fit only the training rows and place predictions in original row order."""
+    X = X if isinstance(X, DataFrame) else np.asarray(X)
+    y = target_vector(y)
+    if len(X) != len(y):
+        raise ValueError("X and y must have the same number of rows.")
 
-    oof_preds = np.zeros(len(y_arr), dtype=np.float64)
-    fold_mses: list[float] = []
-    fold_maes: list[float] = []
-
-    for train_idx, val_idx in splitter.split(X_arr):
-        X_tr, y_tr = X_arr[train_idx], y_arr[train_idx]
-        X_va, y_va = X_arr[val_idx], y_arr[val_idx]
-
-        # Защита от Data Leakage: скейлер обучается ТОЛЬКО на train_idx!
-        if scaler_factory is not None:
-            scaler = scaler_factory()
-            X_tr = scaler.fit_transform(X_tr)
-            X_va = scaler.transform(X_va)
-
-        model = model_factory()
-        model.fit(X_tr, y_tr)
-        preds = model.predict(X_va)
-
-        oof_preds[val_idx] = preds
-        fold_mses.append(mse(y_va, preds))
-        fold_maes.append(mae(y_va, preds))
-
-    return {
-        "oof_preds": oof_preds,
-        "oof_mse": mse(y_arr, oof_preds),
-        "oof_mae": mae(y_arr, oof_preds),
-        "oof_r2": r2(y_arr, oof_preds),
-        "oof_mape": mape(y_arr, oof_preds),
-        "fold_mse_mean": float(np.mean(fold_mses)),
-        "fold_mse_std": float(np.std(fold_mses)),
-    }
+    predictions = np.empty_like(y)
+    seen = np.zeros(len(y), dtype=bool)
+    for training, validation in folds:
+        if np.intersect1d(training, validation).size:
+            raise ValueError("Training and validation rows must be disjoint.")
+        if seen[validation].any() or np.unique(validation).size != validation.size:
+            raise ValueError("Each row must be held out exactly once.")
+        predict = fit(X.take(training, axis=0), y[training])
+        predictions[validation] = np.asarray(predict(X.take(validation, axis=0))).reshape(validation.shape)
+        seen[validation] = True
+    if not seen.all():
+        raise ValueError("Each row must be held out exactly once.")
+    return predictions
 
 
-def cross_val_evaluate_df(
-    df: pd.DataFrame,
-    target_col: str,
-    splitter: KFold | LeaveOneOut,
-    fe_factory: Callable[[], Any],
-    model_factory: Callable[[], Any],
-    scaler_factory: Callable[[], Any] | None = None,
-) -> dict[str, Any]:
-    """Честная CV для DataFrame: FeatureEngineer и Scaler обучаются строго внутри каждого фолда."""
-    y_arr = df[target_col].to_numpy(dtype=np.float64)
-    oof_preds = np.zeros(len(df), dtype=np.float64)
-    fold_mses: list[float] = []
+def k_fold_cv(
+    X: Features, y: ArrayLike, fit: FitPredictor, *, k: int = 5,
+    random_state: int = SEED, groups: ArrayLike | None = None,
+) -> np.ndarray:
+    """Return aligned predictions from the held-out K-fold rows."""
+    return cross_validate(X, y, KFold(k, random_state=random_state).split(X, groups), fit)
 
-    for train_idx, val_idx in splitter.split(df):
-        df_tr = df.iloc[train_idx]
-        df_va = df.iloc[val_idx]
-        y_tr, y_va = y_arr[train_idx], y_arr[val_idx]
 
-        fe = fe_factory()
-        X_tr = fe.fit_transform(df_tr)
-        X_va = fe.transform(df_va)
-
-        if scaler_factory is not None:
-            scaler = scaler_factory()
-            X_tr = scaler.fit_transform(X_tr)
-            X_va = scaler.transform(X_va)
-
-        model = model_factory()
-        model.fit(X_tr, y_tr)
-        preds = model.predict(X_va)
-
-        oof_preds[val_idx] = preds
-        fold_mses.append(mse(y_va, preds))
-
-    return {
-        "oof_preds": oof_preds,
-        "oof_mse": mse(y_arr, oof_preds),
-        "oof_mae": mae(y_arr, oof_preds),
-        "oof_r2": r2(y_arr, oof_preds),
-        "oof_mape": mape(y_arr, oof_preds),
-        "fold_mse_mean": float(np.mean(fold_mses)),
-        "fold_mse_std": float(np.std(fold_mses)),
-    }
+def leave_one_out_cv(X: Features, y: ArrayLike, fit: FitPredictor) -> np.ndarray:
+    """Return predictions from the individual held-out rows."""
+    return cross_validate(X, y, LeaveOneOut().split(X), fit)
