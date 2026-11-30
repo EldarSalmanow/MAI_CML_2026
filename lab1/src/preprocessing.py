@@ -1,279 +1,130 @@
-from dataclasses import dataclass
-
+from abc import abstractmethod
+from typing import Optional
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import MinMaxScaler as SkMinMax, StandardScaler
-
-from .config import DEMO_COLUMNS, TARGET, ProjectConfig
 
 
-def target_vector(y):
-    return np.asarray(y, dtype=float).ravel()
+from .features import BaseTransformer
 
 
-def regression_inputs(X, y):
-    return np.asarray(X, dtype=float), target_vector(y)
+class BaseScaler(BaseTransformer):
+    """Базовый интерфейс для нормализаторов данных."""
 
+    @abstractmethod
+    def fit(self, X: np.ndarray, y=None) -> "BaseScaler":
+        """Вычисляет параметры масштабирования по обучающей выборке."""
+        pass
 
-def center_columns(X):
-    mean = X.mean(axis=0)
-    return X - mean, mean
+    @abstractmethod
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        """Применяет масштабирование к данным."""
+        pass
 
-
-class ZScoreScaler:
-    def fit(self, X, y=None):
-        X = np.asarray(X, dtype=float)
-        self.mean = X.mean(axis=0)
-        scale = X.std(axis=0)
-        self.scale = np.where(scale == 0, 1.0, scale)
-        return self
-
-    def transform(self, X):
-        return (np.asarray(X, dtype=float) - self.mean) / self.scale
-
-    def fit_transform(self, X, y=None):
+    def fit_transform(self, X: np.ndarray, y=None) -> np.ndarray:
+        """Обучает скейлер и сразу преобразует данные."""
         return self.fit(X, y).transform(X)
 
 
-class MinMaxScaler:
-    def fit(self, X, y=None):
+class StandardScaler(BaseScaler):
+    """Z-score нормализация: (X - mean) / std."""
+
+    def __init__(self) -> None:
+        self.mean_: Optional[np.ndarray] = None
+        self.std_: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y=None) -> "StandardScaler":
         X = np.asarray(X, dtype=float)
-        self.minimum = X.min(axis=0)
-        span = X.max(axis=0) - self.minimum
-        self.scale = np.where(span == 0, 1.0, span)
+        self.mean_ = X.mean(axis=0)
+        self.std_ = X.std(axis=0)
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        return (np.asarray(X) - self.mean_) / np.where(self.std_ == 0, 1, self.std_)
+
+
+class MinMaxScaler(BaseScaler):
+    """Min-Max нормализация в заданный диапазон [feature_range[0], feature_range[1]]."""
+
+    def __init__(self, feature_range: tuple[float, float] = (0.0, 1.0)) -> None:
+        self.feature_range = feature_range
+        self.min_: Optional[np.ndarray] = None
+        self.max_: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y=None) -> "MinMaxScaler":
+        X = np.asarray(X, dtype=float)
+        self.min_ = X.min(axis=0)
+        self.max_ = X.max(axis=0)
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        low, high = self.feature_range
+        span = self.max_ - self.min_
+        return low + (high - low) * (np.asarray(X) - self.min_) / np.where(span == 0, 1, span)
+
+
+class LoanFeatures(BaseTransformer):
+    """Заполняет пропуски, строит финансовые признаки и кодирует категории."""
+
+    def _prepare(self, X):
+        frame = X.drop(columns="ID", errors="ignore").copy()
+        if "ApplicationDate" in frame:
+            date = pd.to_datetime(frame.pop("ApplicationDate"), errors="coerce")
+            frame["ApplicationMonth"] = date.dt.month
+        return frame.replace([np.inf, -np.inf], np.nan)
+
+    def _encode(self, frame):
+        frame = frame.fillna(self.medians_)
+        # Группы кредитного рейтинга и дохода из первой версии ЛР.
+        for col, cuts in {"CreditScore": [600, 650, 700, 750],
+                          "AnnualIncome": [30000, 50000, 80000, 120000],
+                          "DebtToIncomeRatio": [0.2, 0.3, 0.4, 0.5],
+                          "NetWorth": [50000, 100000, 250000, 500000]}.items():
+            if col in frame:
+                frame[col + "Group"] = np.searchsorted(cuts, frame[col], side="right")
+
+        # Упрощённый финансовый индекс из lab1. Коэффициенты заданы вручную.
+        fields = {"CreditScore", "MonthlyIncome", "TotalDebtToIncomeRatio", "LoanAmount",
+                  "InterestRate", "BankruptcyHistory", "NetWorth"}
+        if fields.issubset(frame):
+            margin = (
+                frame["CreditScore"] / 250 - 12 * frame["MonthlyIncome"] / 100000
+                + 2 * frame["TotalDebtToIncomeRatio"] + frame["LoanAmount"] / 90000
+                + 10 * frame["InterestRate"] + 0.5 * frame["BankruptcyHistory"]
+                - frame["NetWorth"] / 500000 - 4.35
+            )
+            frame["FinancialIndex"] = 1 / (1 + np.exp((3 * margin).clip(-50, 50)))
+        return pd.get_dummies(frame, dummy_na=True)
+
+    def fit(self, X, y=None):
+        frame = self._prepare(X)
+        self.medians_ = frame.select_dtypes("number").median().fillna(0)
+        self.columns_ = self._encode(frame).columns
         return self
 
     def transform(self, X):
-        return (np.asarray(X, dtype=float) - self.minimum) / self.scale
-
-    def fit_transform(self, X, y=None):
-        return self.fit(X, y).transform(X)
+        encoded = self._encode(self._prepare(X))
+        return encoded.reindex(columns=self.columns_, fill_value=0).to_numpy(dtype=float)
 
 
-class Imputer:
-    def __init__(self, strategy="median", fill_value=0.0):
-        self.strategy = strategy
-        self.fill_value = fill_value
-
-    def fit(self, X, y=None):
-        cols = np.asarray(X, dtype=float).T
-        self.statistics = np.full(len(cols), self.fill_value, dtype=float)
-        if self.strategy != "constant":
-            fn = np.mean if self.strategy == "mean" else np.median
-            for i, col in enumerate(cols):
-                valid = col[np.isfinite(col)]
-                if valid.size:
-                    self.statistics[i] = fn(valid)
-        return self
-
-    def transform(self, X):
-        X = np.asarray(X, dtype=float)
-        return np.where(np.isfinite(X), X, self.statistics)
-
-    def fit_transform(self, X, y=None):
-        return self.fit(X, y).transform(X)
+def prepare_train(train_df: pd.DataFrame, target_col: str = "RiskScore") -> pd.DataFrame:
+    """Оставляет уникальные строки с корректной меткой."""
+    train = train_df.dropna(subset=[target_col]).drop_duplicates()
+    if target_col == "RiskScore":
+        train = train[train[target_col].between(0, 100)]
+    return train.reset_index(drop=True)
 
 
-class OutlierWinsorizer:
-    def __init__(self, lower_quantile=0.01, upper_quantile=0.99):
-        self.lower_quantile = lower_quantile
-        self.upper_quantile = upper_quantile
-
-    def fit(self, X, y=None):
-        cols = np.asarray(X, dtype=float).T
-        self.lower = np.full(len(cols), -np.inf)
-        self.upper = np.full(len(cols), np.inf)
-        for i, col in enumerate(cols):
-            valid = col[np.isfinite(col)]
-            if valid.size:
-                self.lower[i], self.upper[i] = np.quantile(valid, [self.lower_quantile, self.upper_quantile])
-        return self
-
-    def transform(self, X):
-        X = np.asarray(X, dtype=float)
-        return np.where(np.isfinite(X), np.clip(X, self.lower, self.upper), X)
-
-    def fit_transform(self, X, y=None):
-        return self.fit(X, y).transform(X)
-
-
-@dataclass
-class DemoSplit:
-    X_train: np.ndarray
-    X_val: np.ndarray
-    y_train: np.ndarray
-    y_val: np.ndarray
-
-
-def compare_scalers_with_sklearn(train, config=ProjectConfig()):
-    X = train[list(DEMO_COLUMNS)].to_numpy()
-    y = train[TARGET].to_numpy()
-    rows = np.random.default_rng(config.seed).permutation(len(train))
-    split = config.demo_train_size
-    fit_idx, val_idx = rows[:split], rows[split : split + config.demo_validation_size]
-    X_train, X_val = X[fit_idx], X[val_idx]
-
-    scaler = ZScoreScaler()
-    comparisons = []
-    for custom, ref in [(scaler, StandardScaler()), (MinMaxScaler(), SkMinMax())]:
-        actual = custom.fit(X_train).transform(X_val)
-        expected = ref.fit(X_train).transform(X_val)
-        np.testing.assert_allclose(actual, expected, atol=1e-10)
-        comparisons.append((type(custom).__name__, float(np.max(np.abs(actual - expected)))))
-
-    demo = DemoSplit(scaler.transform(X_train), scaler.transform(X_val), y[fit_idx], y[val_idx])
-    return demo, pd.DataFrame(comparisons, columns=["Скейлер", "Максимальное расхождение"])
-
-# """Numeric transformers fitted on training data and reused for inference."""
-#
-# from __future__ import annotations
-#
-# from dataclasses import dataclass
-# from typing import Self
-#
-# import numpy as np
-# import pandas as pd
-# from numpy.typing import ArrayLike
-# from sklearn.base import BaseEstimator, TransformerMixin
-#
-# from .config import DEMO_COLUMNS, TARGET, ProjectConfig
-#
-#
-# def target_vector(y):
-#     """Accept a vector or a single-column matrix of targets."""
-#     values = np.asarray(y, dtype=np.float64)
-#     if values.ndim == 2 and values.shape[1] == 1:
-#         values = values[:, 0]
-#     if values.ndim != 1 or not len(values):
-#         raise ValueError("Supply a nonempty vector of targets.")
-#     return values
-#
-#
-# def regression_inputs(X, y):
-#     """Convert regression inputs and check that each row has one target."""
-#     features, target = np.asarray(X, dtype=float), target_vector(y)
-#     if len(features) != len(target):
-#         raise ValueError("X and y must contain the same number of samples.")
-#     return features, target
-#
-#
-# def center_columns(X):
-#     """Return centered columns and their means with a rounding correction."""
-#     mean = X.mean(axis=0)
-#     centered = X - mean
-#     correction = centered.mean(axis=0)
-#     return centered - correction, mean + correction
-#
-#
-# class ZScoreScaler(TransformerMixin, BaseEstimator):
-#     """Standardize each column using training mean and population variance."""
-#
-#     def fit(self, X: ArrayLike, y=None) -> Self:
-#         """Store the training mean and scale, using scale 1 for constant columns."""
-#         centered, self.mean = center_columns(np.asarray(X, dtype=float))
-#         scale = np.sqrt(np.mean(np.square(centered), axis=0))
-#         self.scale = np.where(scale == 0, 1.0, scale)
-#         return self
-#
-#     def transform(self, X: ArrayLike) -> np.ndarray:
-#         """Apply the stored training statistics."""
-#         return (np.asarray(X, dtype=float) - self.mean) / self.scale
-#
-# class MinMaxScaler(TransformerMixin, BaseEstimator):
-#     """Map training extrema to 0 and 1 and extrapolate on new rows."""
-#
-#     def fit(self, X: ArrayLike, y=None) -> Self:
-#         """Store training extrema, using a unit denominator for a zero range."""
-#         values = np.asarray(X, dtype=float)
-#         self.minimum = values.min(axis=0)
-#         span = values.max(axis=0) - self.minimum
-#         self.scale = np.where(span == 0, 1.0, span)
-#         return self
-#
-#     def transform(self, X: ArrayLike) -> np.ndarray:
-#         """Apply the stored extrema without clipping validation or test values."""
-#         return (np.asarray(X, dtype=float) - self.minimum) / self.scale
-#
-#
-# class Imputer(TransformerMixin, BaseEstimator):
-#     """Replace NaN and infinity with per-column training statistics."""
-#
-#     def __init__(self, strategy="median", fill_value=0.0):
-#         self.strategy = strategy
-#         self.fill_value = fill_value
-#
-#     def fit(self, X: ArrayLike, y=None) -> Self:
-#         """Learn replacements from finite values, using fill_value for empty columns."""
-#         columns = np.asarray(X, dtype=float).T
-#         self.statistics = np.full(len(columns), self.fill_value, dtype=float)
-#         if self.strategy != "constant":
-#             reduce = np.mean if self.strategy == "mean" else np.median
-#             for i, column in enumerate(columns):
-#                 observed = column[np.isfinite(column)]
-#                 if observed.size:
-#                     self.statistics[i] = reduce(observed)
-#         return self
-#
-#     def transform(self, X):
-#         """Fill nonfinite entries without dropping rows or columns."""
-#         values = np.asarray(X, dtype=float)
-#         return np.where(np.isfinite(values), values, self.statistics)
-#
-#
-# class OutlierWinsorizer(TransformerMixin, BaseEstimator):
-#     """Limit features to per-column training quantiles."""
-#
-#     def __init__(self, lower_quantile=0.01, upper_quantile=0.99):
-#         self.lower_quantile = lower_quantile
-#         self.upper_quantile = upper_quantile
-#
-#     def fit(self, X: ArrayLike, y=None) -> Self:
-#         """Learn quantile limits from finite training values in each column."""
-#         columns = np.asarray(X, dtype=float).T
-#         self.lower = np.full(len(columns), -np.inf)
-#         self.upper = np.full(len(columns), np.inf)
-#         quantiles = [self.lower_quantile, self.upper_quantile]
-#         for i, column in enumerate(columns):
-#             observed = column[np.isfinite(column)]
-#             if observed.size:
-#                 self.lower[i], self.upper[i] = np.quantile(observed, quantiles)
-#         return self
-#
-#     def transform(self, X):
-#         """Clip finite values, preserving missing entries for a separate imputer."""
-#         values = np.asarray(X, dtype=float)
-#         return np.where(np.isfinite(values), np.clip(values, self.lower, self.upper), values)
-#
-#
-# @dataclass(frozen=True)
-# class DemoSplit:
-#     """Scaled training and holdout arrays for comparisons with sklearn."""
-#     X_train: np.ndarray
-#     X_val: np.ndarray
-#     y_train: np.ndarray
-#     y_val: np.ndarray
-#
-#
-# def compare_scalers_with_sklearn(
-#     train: pd.DataFrame, config: ProjectConfig = ProjectConfig(),
-# ) -> tuple[DemoSplit, pd.DataFrame]:
-#     """Fit both custom scalers on the same subset and check held-out rows."""
-#     from sklearn.preprocessing import MinMaxScaler as SkMinMax
-#     from sklearn.preprocessing import StandardScaler
-#
-#     X = train[list(DEMO_COLUMNS)].to_numpy()
-#     y = train[TARGET].to_numpy()
-#     rows = np.random.default_rng(config.seed).permutation(len(train))
-#     split = config.demo_train_size
-#     fit_rows, val_rows = rows[:split], rows[split:split + config.demo_validation_size]
-#     X_train, X_val = X[fit_rows], X[val_rows]
-#     standardizer = ZScoreScaler()
-#     comparisons = []
-#     for custom, reference in [(standardizer, StandardScaler()), (MinMaxScaler(), SkMinMax())]:
-#         actual = custom.fit(X_train).transform(X_val)
-#         expected = reference.fit(X_train).transform(X_val)
-#         np.testing.assert_allclose(actual, expected, atol=1e-10)
-#         comparisons.append((type(custom).__name__, float(np.max(np.abs(actual - expected)))))
-#     demo = DemoSplit(standardizer.transform(X_train), standardizer.transform(X_val),
-#                      y[fit_rows], y[val_rows])
-#     return demo, pd.DataFrame(comparisons, columns=["Скейлер", "Максимальное расхождение"])
+def preprocess_features(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    target_col: str = "RiskScore"
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Выполняет базовую очистку, обработку пропусков, кодирование категорий
+    и генерацию новых признаков (feature engineering) без утечки данных из test.
+    Возвращает (X_train, y_train, X_test).
+    """
+    train = prepare_train(train_df, target_col)
+    features = LoanFeatures()
+    X_train = features.fit_transform(train.drop(columns=target_col))
+    return X_train, train[target_col].to_numpy(), features.transform(test_df)
