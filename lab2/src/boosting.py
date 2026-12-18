@@ -1,15 +1,12 @@
 import numpy as np
-from scipy.special import expit
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.tree import DecisionTreeRegressor
 
 
 class GradientBoostingClassifier(ClassifierMixin, BaseEstimator):
-    """Деревья, обученные на антиградиенте бинарной логистической потери."""
-
-    def __init__(self, n_estimators=100, learning_rate=0.1, max_depth=3,
-                 min_samples_leaf=15, subsample=1.0, n_iter_no_change=None,
-                 tol=1e-4, random_state=None):
+    def __init__(self, n_estimators: int = 100, learning_rate: float = 0.1, max_depth: int = 3,
+                 min_samples_leaf: int = 15, subsample: float = 1.0,
+                 n_iter_no_change: int | None = None, tol: float = 1e-4, random_state=None):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -20,79 +17,94 @@ class GradientBoostingClassifier(ClassifierMixin, BaseEstimator):
         self.random_state = random_state
 
     @staticmethod
-    def _log_loss(y, raw):
-        return float(np.logaddexp(0, np.where(y, -raw, raw)).mean())
+    def _sigmoid(z: np.ndarray) -> np.ndarray:
+        out = np.empty_like(z, dtype=float)
 
-    def fit(self, X, y, *, eval_set=None):
+        pos = z >= 0
+
+        out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+
+        exp_z = np.exp(z[~pos])
+
+        out[~pos] = exp_z / (1.0 + exp_z)
+
+        return out
+
+    @staticmethod
+    def _log_loss(y: np.ndarray, raw: np.ndarray) -> float:
+        return float(np.mean(np.maximum(raw, 0.0) - raw * y + np.log1p(np.exp(-np.abs(raw)))))
+
+    def fit(self, X, y, eval_set=None):
         if self.n_iter_no_change is not None and eval_set is None:
             raise ValueError("Для ранней остановки передайте eval_set=(X_val, y_val).")
-        X = np.asarray(X, dtype=np.float32)
-        self.n_features_in_ = X.shape[1]
+
+        X = np.asarray(X, dtype=float)
         self.classes_ = np.unique(y)
-        if len(self.classes_) != 2:
-            raise ValueError("Для обучения нужны ровно два класса.")
-        target = np.asarray(y) == self.classes_[1]
-        prior = target.mean()
-        self.initial_score_ = float(np.log(prior) - np.log1p(-prior))
+        target = (np.asarray(y) == self.classes_[1]).astype(float)
+
+        prior = np.clip(target.mean(), 1e-15, 1.0 - 1e-15)
+        self.initial_score_ = float(np.log(prior / (1.0 - prior)))
         raw = np.full(len(X), self.initial_score_)
+
         self.estimators_ = []
         self.train_loss_ = [self._log_loss(target, raw)]
         self.val_loss_ = []
+
         if eval_set is not None:
             X_val, y_val = eval_set
-            X_val = np.asarray(X_val, dtype=np.float32)
-            val_target = np.asarray(y_val) == self.classes_[1]
+            X_val = np.asarray(X_val, dtype=float)
+            val_target = (np.asarray(y_val) == self.classes_[1]).astype(float)
             val_raw = np.full(len(X_val), self.initial_score_)
             self.val_loss_.append(self._log_loss(val_target, val_raw))
-            progress_loss = self.val_loss_[0]
-            last_progress = 0
+            best_loss, best_step = self.val_loss_[0], 0
 
         rng = np.random.default_rng(self.random_state)
-        n_samples = max(1, int(len(X) * self.subsample))
-        all_rows = np.arange(len(X))
-        for step in range(1, self.n_estimators + 1):
-            probability = expit(raw)
-            residuals = target - probability
-            rows = all_rows if n_samples == len(X) else rng.choice(all_rows, n_samples, replace=False)
-            tree = DecisionTreeRegressor(max_depth=self.max_depth, min_samples_leaf=self.min_samples_leaf,
-                                         random_state=int(rng.integers(2**31 - 1)))
-            tree.fit(X[rows], residuals[rows])
-            leaves = tree.apply(X)
+        sub_size = max(1, int(len(X) * self.subsample))
 
-            # Шаг Ньютона в каждом листе по объектам подвыборки.
-            n_nodes = tree.tree_.node_count
-            gradient = np.bincount(leaves[rows], weights=residuals[rows], minlength=n_nodes)
-            hessian = probability[rows] * expit(-raw[rows])
-            curvature = np.bincount(leaves[rows], weights=hessian, minlength=n_nodes)
-            values = (gradient / np.maximum(curvature, 1e-12)).clip(-10, 10)
-            self.estimators_.append((tree, values))
-            raw += self.learning_rate * values[leaves]
+        for step in range(1, self.n_estimators + 1):
+            residuals = target - self._sigmoid(raw)
+            if sub_size < len(X):
+                rows = rng.choice(len(X), size=sub_size, replace=False)
+                X_step, r_step = X[rows], residuals[rows]
+            else:
+                X_step, r_step = X, residuals
+
+            tree = DecisionTreeRegressor(
+                max_depth=self.max_depth,
+                min_samples_leaf=self.min_samples_leaf,
+                random_state=int(rng.integers(0, 2**31 - 1)),
+            )
+            tree.fit(X_step, r_step)
+            self.estimators_.append(tree)
+
+            raw += self.learning_rate * tree.predict(X)
             self.train_loss_.append(self._log_loss(target, raw))
 
             if eval_set is not None:
-                val_raw += self.learning_rate * values[tree.apply(X_val)]
-                loss = self._log_loss(val_target, val_raw)
-                self.val_loss_.append(loss)
-                if loss < progress_loss - self.tol:
-                    progress_loss, last_progress = loss, step
-                if self.n_iter_no_change is not None and step - last_progress >= self.n_iter_no_change:
+                val_raw += self.learning_rate * tree.predict(X_val)
+                val_loss = self._log_loss(val_target, val_raw)
+                self.val_loss_.append(val_loss)
+                if val_loss < best_loss - self.tol:
+                    best_loss, best_step = val_loss, step
+                if self.n_iter_no_change is not None and (step - best_step) >= self.n_iter_no_change:
                     break
 
         if self.n_iter_no_change is not None:
-            self.estimators_ = self.estimators_[:np.argmin(self.val_loss_)]
+            best_idx = int(np.argmin(self.val_loss_))
+            self.estimators_ = self.estimators_[:best_idx]
         self.best_iteration_ = len(self.estimators_)
         return self
 
-    def decision_function(self, X):
-        X = np.asarray(X, dtype=np.float32)
+    def decision_function(self, X) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
         raw = np.full(len(X), self.initial_score_)
-        for tree, values in self.estimators_:
-            raw += self.learning_rate * values[tree.apply(X)]
+        for tree in self.estimators_:
+            raw += self.learning_rate * tree.predict(X)
         return raw
 
-    def predict_proba(self, X):
-        raw = self.decision_function(X)
-        return np.column_stack((expit(-raw), expit(raw)))
+    def predict_proba(self, X) -> np.ndarray:
+        p1 = self._sigmoid(self.decision_function(X))
+        return np.column_stack((1.0 - p1, p1))
 
-    def predict(self, X):
+    def predict(self, X) -> np.ndarray:
         return self.classes_[(self.decision_function(X) > 0).astype(int)]
