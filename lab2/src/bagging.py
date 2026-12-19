@@ -6,8 +6,12 @@ from .metrics import accuracy
 
 
 class BaggingClassifier(ClassifierMixin, BaseEstimator):
-    def __init__(self, estimator=None, n_estimators: int = 50, max_samples=1.0,
-                 max_features=1.0, random_state=None):
+    def __init__(self,
+                 estimator=None,
+                 n_estimators: int = 50,
+                 max_samples=1.0,
+                 max_features=1.0,
+                 random_state=None):
         self.estimator = estimator
         self.n_estimators = n_estimators
         self.max_samples = max_samples
@@ -28,6 +32,7 @@ class BaggingClassifier(ClassifierMixin, BaseEstimator):
 
         base = DecisionTreeClassifier() if self.estimator is None else self.estimator
         rng = np.random.default_rng(self.random_state)
+
         self.classes_, y_encoded = np.unique(y, return_inverse=True)
 
         self.estimators_ = []
@@ -40,8 +45,9 @@ class BaggingClassifier(ClassifierMixin, BaseEstimator):
             features = rng.choice(self.n_features_in_, size=feature_size, replace=False)
 
             model = clone(base)
-            if "random_state" in model.get_params():
-                model.set_params(random_state=int(rng.integers(0, 2**31 - 1)))
+            for param in model.get_params():
+                if param.split("__")[-1] == "random_state":
+                    model.set_params(**{param: int(rng.integers(0, 2**31 - 1))})
 
             model.fit(X[rows][:, features], y_encoded[rows])
             self.estimators_.append(model)
@@ -61,7 +67,11 @@ class BaggingClassifier(ClassifierMixin, BaseEstimator):
 
         self.oob_decision_function_ = np.full_like(oob_sum, np.nan)
         self.oob_decision_function_[covered] = oob_sum[covered] / self.oob_counts_[covered, None]
-        self.oob_score_ = accuracy(y_encoded[covered], self.oob_decision_function_[covered].argmax(axis=1)) if covered.any() else np.nan
+        self.oob_score_ = np.nan
+
+        if covered.any():
+            oob_labels = self.oob_decision_function_[covered].argmax(axis=1)
+            self.oob_score_ = accuracy(y_encoded[covered], oob_labels)
 
         return self
 

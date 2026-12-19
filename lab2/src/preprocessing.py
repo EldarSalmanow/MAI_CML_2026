@@ -13,13 +13,11 @@ CATEGORICAL = [
 
 
 def prepare_train(raw: pd.DataFrame) -> pd.DataFrame:
-    """Удаляет строки без бинарной метки и точные дубликаты до разбиения."""
     train = raw.loc[raw[TARGET].isin([0, 1])].drop_duplicates().reset_index(drop=True)
     return train.astype({TARGET: int})
 
 
 def loan_features(X: pd.DataFrame) -> pd.DataFrame:
-    """Восстанавливает расчётные поля и строит признаки платёжеспособности."""
     frame = X.drop(columns=["ID", "ApplicationDate"], errors="ignore")
     month = pd.to_datetime(X["ApplicationDate"], errors="coerce").dt.month
     angle = 2 * np.pi * (month - 1) / 12
@@ -27,7 +25,6 @@ def loan_features(X: pd.DataFrame) -> pd.DataFrame:
     frame["MonthCos"] = np.cos(angle)
 
     rate = frame["InterestRate"] / 12
-    # Обратная формула аннуитета, включая предел при нулевой ставке.
     factor = -np.expm1(-frame["LoanDuration"] * np.log1p(rate)) / rate.where(rate != 0)
     factor = factor.mask(rate == 0, frame["LoanDuration"])
     principal = frame["MonthlyLoanPayment"] * factor
@@ -43,7 +40,6 @@ def loan_features(X: pd.DataFrame) -> pd.DataFrame:
 
 
 def native_categories(X: pd.DataFrame) -> pd.DataFrame:
-    """Готовит строковые категории для CatBoost, оставляя числовые NaN."""
     frame = X.copy()
     frame[CATEGORICAL] = frame[CATEGORICAL].astype("string").fillna("__missing__").astype(str)
     return frame
@@ -61,7 +57,3 @@ def make_preprocessing(*, native=False) -> Pipeline:
         ("features", FunctionTransformer(loan_features)),
         ("encoding", encoding),
     ])
-
-
-def make_pipeline(estimator, *, native=False) -> Pipeline:
-    return Pipeline([("preprocessing", make_preprocessing(native=native)), ("model", estimator)])

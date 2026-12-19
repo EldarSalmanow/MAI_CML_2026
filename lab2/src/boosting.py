@@ -4,9 +4,15 @@ from sklearn.tree import DecisionTreeRegressor
 
 
 class GradientBoostingClassifier(ClassifierMixin, BaseEstimator):
-    def __init__(self, n_estimators: int = 100, learning_rate: float = 0.1, max_depth: int = 3,
-                 min_samples_leaf: int = 15, subsample: float = 1.0,
-                 n_iter_no_change: int | None = None, tol: float = 1e-4, random_state=None):
+    def __init__(self,
+                 n_estimators: int = 100,
+                 learning_rate: float = 0.1,
+                 max_depth: int = 3,
+                 min_samples_leaf: int = 15,
+                 subsample: float = 1.0,
+                 n_iter_no_change: int | None = None,
+                 tol: float = 1e-4,
+                 random_state=None):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -56,7 +62,7 @@ class GradientBoostingClassifier(ClassifierMixin, BaseEstimator):
             val_target = (np.asarray(y_val) == self.classes_[1]).astype(float)
             val_raw = np.full(len(X_val), self.initial_score_)
             self.val_loss_.append(self._log_loss(val_target, val_raw))
-            best_loss, best_step = self.val_loss_[0], 0
+            reference_loss, last_improved_step = self.val_loss_[0], 0
 
         rng = np.random.default_rng(self.random_state)
         sub_size = max(1, int(len(X) * self.subsample))
@@ -83,27 +89,36 @@ class GradientBoostingClassifier(ClassifierMixin, BaseEstimator):
             if eval_set is not None:
                 val_raw += self.learning_rate * tree.predict(X_val)
                 val_loss = self._log_loss(val_target, val_raw)
+
                 self.val_loss_.append(val_loss)
-                if val_loss < best_loss - self.tol:
-                    best_loss, best_step = val_loss, step
-                if self.n_iter_no_change is not None and (step - best_step) >= self.n_iter_no_change:
+
+                if val_loss < reference_loss - self.tol:
+                    reference_loss, last_improved_step = val_loss, step
+
+                if self.n_iter_no_change is not None and step - last_improved_step >= self.n_iter_no_change:
                     break
 
         if self.n_iter_no_change is not None:
             best_idx = int(np.argmin(self.val_loss_))
+
             self.estimators_ = self.estimators_[:best_idx]
+
         self.best_iteration_ = len(self.estimators_)
+
         return self
 
     def decision_function(self, X) -> np.ndarray:
         X = np.asarray(X, dtype=float)
         raw = np.full(len(X), self.initial_score_)
+
         for tree in self.estimators_:
             raw += self.learning_rate * tree.predict(X)
+
         return raw
 
     def predict_proba(self, X) -> np.ndarray:
         p1 = self._sigmoid(self.decision_function(X))
+
         return np.column_stack((1.0 - p1, p1))
 
     def predict(self, X) -> np.ndarray:
